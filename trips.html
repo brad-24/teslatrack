@@ -413,6 +413,10 @@ button.work:disabled { opacity: .6; cursor: wait; }
 .splitbtn.confirm { border-color: var(--accent); }
 select.drvsel { font: inherit; font-size: 13px; padding: 3px 6px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--surface-2); color: var(--text); cursor: pointer; }
+.dguess { font-size: 11px; margin-left: 6px; color: var(--text-3); white-space: nowrap; }
+.dguess.unsure { color: var(--warn); font-weight: 600; }
+.drvok { font: inherit; font-size: 12px; margin-left: 4px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--border);
+  background: none; color: var(--text); cursor: pointer; }
 .drivers { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .drv { background: var(--surface-2); border-radius: 10px; padding: 12px 14px; }
 .drv .dn { font-size: 16px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
@@ -475,7 +479,9 @@ tbody tr.trip.sel td { background: var(--surface-2); color: var(--text); }
     <div class="drivers" id="drivers"></div>
     <div class="chartnote">Stars rate how efficiently each driver drives. Each trip is compared with the energy the household usually uses
       on trips at similar speeds, so school runs and highway trips are judged fairly. 3 stars is average (within 3%), 4 stars uses 3 to 10% less
-      energy, 5 stars more than 10% less. 2 and 1 stars use 3 to 10% and over 10% more. A driver needs 50 km of trips to be rated. Each trip starts with the first driver; change it in the Trips table.</div>
+      energy, 5 stars more than 10% less. 2 and 1 stars use 3 to 10% and over 10% more. A driver needs 50 km of trips to be rated.<br>Drivers are filled in by themselves where they can be: from the settings in each
+      driver's profile on the car (follow distance, temperature and the like), or from when and where each driver usually goes. Trips marked
+      "auto" were worked out this way and "check" means it's a guess. Pick the right driver, or tap ✓ if it's right, and it learns from that.</div>
   </section>
 
   <section class="card" style="margin-bottom:14px">
@@ -572,7 +578,7 @@ tbody tr.trip.sel td { background: var(--surface-2); color: var(--text); }
       var d = new Date(t.start * 1000);
       $("maptitle").textContent = d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + ", " + hm(t.start) + " to " + hm(t.end);
       $("tripinfo").innerHTML = "<div class='route'>" + place(t.start_place, t.start_loc) + " to " + place(t.end_place, t.end_loc) + "</div>" +
-        (drivers.length ? "<span>Driver <b>" + esc(driverOf(t)) + "</b></span>" : "") +
+        (drivers.length ? "<span>Driver <b>" + esc(driverOf(trips.filter(function (x) { return x.id === t.id; })[0] || t)) + "</b></span>" : "") +
         "<span><b>" + t.km.toFixed(1) + "</b> km</span><span><b>" + dur(t.minutes) + "</b></span>" +
         (t.wh_km ? "<span><b>" + t.wh_km + "</b> Wh/km</span>" : "") + (t.kwh ? "<span><b>" + t.kwh.toFixed(1) + "</b> kWh</span>" : "") +
         (t.soc_start !== null && t.soc_end !== null ? "<span>Battery <b>" + t.soc_start + "% to " + t.soc_end + "%</b></span>" : "") +
@@ -698,7 +704,20 @@ tbody tr.trip.sel td { background: var(--surface-2); color: var(--text); }
   });
   // ---- drivers: who drove each trip, and how each driver compares
   var drivers = [];
-  function driverOf(t) { return t.driver && drivers.indexOf(t.driver) >= 0 ? t.driver : drivers[0]; }
+  function driverOf(t) {
+    if (t.driver && drivers.indexOf(t.driver) >= 0) return t.driver;
+    if (t.driver_guess && drivers.indexOf(t.driver_guess) >= 0) return t.driver_guess;
+    return drivers[0];
+  }
+  function confirmed(t) { return !!(t.driver && drivers.indexOf(t.driver) >= 0); }
+  // how a driver nobody picked was worked out
+  function guessNote(t) {
+    if (confirmed(t) || drivers.length < 2) return "";
+    var how = t.driver_how, tip = how === "settings" ? "Worked out from the driver's profile settings on the car"
+      : how === "habits" ? "Worked out from when and where this driver usually goes (" + t.driver_pct + "% sure)" : "Just a guess: pick who drove";
+    return "<span class='dguess" + (how === "settings" || how === "habits" ? "" : " unsure") + "' title='" + tip + "'>" +
+      (how === "settings" || how === "habits" ? "auto" : "check") + "</span><button class='drvok' type='button' title='That's right' aria-label='Confirm driver'>✓</button>";
+  }
   // a trip's speed band, so town trips are compared with town trips and highway with highway
   function band(t) { var v = t.avg_kmh || 0; return v < 40 ? 0 : v < 70 ? 1 : 2; }
   function median(a) { a = a.slice().sort(function (x, y) { return x - y; }); var m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; }
@@ -757,7 +776,7 @@ tbody tr.trip.sel td { background: var(--surface-2); color: var(--text); }
     if (!drivers.length) return "";
     var d = driverOf(t);
     return "<td><select class='drvsel' aria-label='Driver'>" + drivers.map(function (n) {
-      return "<option" + (n === d ? " selected" : "") + ">" + esc(n) + "</option>"; }).join("") + "</select></td>";
+      return "<option" + (n === d ? " selected" : "") + ">" + esc(n) + "</option>"; }).join("") + "</select>" + guessNote(t) + "</td>";
   }
   $("rows").addEventListener("change", function (e) {
     var sel = e.target.closest("select.drvsel");
@@ -766,9 +785,20 @@ tbody tr.trip.sel td { background: var(--surface-2); color: var(--text); }
     if (!t) return;
     sel.disabled = true;
     fetch("/api/trip/" + id + "/driver", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ driver: sel.value }) })
-      .then(function (r) { if (r.ok) t.driver = sel.value; }).catch(function () {}).then(render);
+      .then(function (r) { if (r.ok) t.driver = sel.value; }).catch(function () {}).then(function () { sel.blur(); render(); poll(); });
   });
-  $("rows").addEventListener("click", function (e) { if (e.target.closest("select.drvsel")) e.stopPropagation(); }, true);
+  $("rows").addEventListener("click", function (e) {
+    if (e.target.closest("select.drvsel")) { e.stopPropagation(); return; }
+    var ok = e.target.closest("button.drvok");
+    if (!ok) return;
+    e.stopPropagation();
+    var id = parseInt(ok.closest("tr.trip").getAttribute("data-id"), 10), t = trips.filter(function (x) { return x.id === id; })[0];
+    if (!t) return;
+    var name = driverOf(t);
+    ok.disabled = true;
+    fetch("/api/trip/" + id + "/driver", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ driver: name }) })
+      .then(function (r) { if (r.ok) t.driver = name; }).catch(function () {}).then(poll);
+  }, true);
 
   function poll() {
     var a = document.activeElement;

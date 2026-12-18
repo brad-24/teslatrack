@@ -232,6 +232,16 @@ def parse_fields(data):
         lat, lon = _num(data["Location"].get("latitude")), _num(data["Location"].get("longitude"))
         if lat is not None and lon is not None and (lat or lon):
             upd["_loc"] = (lat, lon)
+    # settings kept in each driver's profile on the car: whichever profile loads (usually picked by whose phone
+    # key opened the car) brings its own values, so together they tell drivers apart
+    num("CruiseFollowDistance", "p_follow", 1, 7, digits=0)
+    num("HvacLeftTemperatureRequest", "p_temp", 10, 35, digits=1)
+    for key, name in (("SpeedLimitWarning", "p_slw"), ("ForwardCollisionWarning", "p_fcw"),
+                      ("LaneDepartureAvoidance", "p_lda"), ("MediaPlaybackSource", "p_media")):
+        if key in data:
+            v = _text(data[key])
+            if v:
+                upd[name] = v[:40]
     if "Version" in data:
         v = _text(data["Version"])
         if v:
@@ -456,6 +466,70 @@ def dist_m(a, b):
     la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
     h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
     return 6371000 * 2 * math.asin(math.sqrt(min(1.0, h)))
+
+
+PROFILE_KEYS = ("p_follow", "p_temp", "p_slw", "p_fcw", "p_lda", "p_media")
+
+
+def guess_drivers(trips, drivers):
+    """Works out who probably drove each trip nobody has picked a driver for, learning from the trips where
+    someone did. Two ways, best first:
+    1. Profile settings: each driver's profile on the car has its own follow distance, temperature and so on.
+       A trip whose settings match two or more trips of one driver, and none of anyone else's, is theirs.
+    2. Habits: when the trip started (weekday or weekend, time of day) and where it went, compared with each
+       driver's picked trips. Used only once there are 10 picked trips and one driver is at least 75% likely.
+    Returns {trip id: (driver, how, percent)}, how being "settings", "habits" or "unsure"."""
+    if not drivers:
+        return {}
+    known = [t for t in trips if t.get("driver") in drivers]
+    prof_of = {d: [t["prof"] for t in known if t["driver"] == d and t.get("prof")] for d in drivers}
+
+    def same(a, b):
+        keys = [k for k in a if k in b]
+        return bool(keys) and all(a[k] == b[k] for k in keys)
+
+    def feats(t):
+        lt = time.localtime(t["start"])
+        day = "we" if lt.tm_wday >= 5 else "wd"
+        sp, ep = t.get("start_place") or "?", t.get("end_place") or "?"
+        return ("t:%s%d" % (day, lt.tm_hour // 2), "e:" + ep, "r:%s>%s" % (sp, ep), "s:" + sp)
+
+    counts = {d: {} for d in drivers}
+    n_of = dict((d, 0) for d in drivers)
+    vocab = [set(), set(), set(), set()]
+    for t in known:
+        d = t["driver"]
+        n_of[d] += 1
+        for i, f in enumerate(feats(t)):
+            counts[d][f] = counts[d].get(f, 0) + 1
+            vocab[i].add(f)
+    out = {}
+    for t in trips:
+        if t.get("driver") in drivers:
+            continue
+        p = t.get("prof")
+        if p:
+            hits = dict((d, sum(1 for q in prof_of[d] if same(p, q))) for d in drivers)
+            matched = [d for d in drivers if hits[d]]
+            if len(matched) == 1 and hits[matched[0]] >= 2:
+                out[t["id"]] = (matched[0], "settings", 100)
+                continue
+        if len(known) >= 10:
+            score = {}
+            for d in drivers:
+                lp = math.log((n_of[d] + 1.0) / (len(known) + len(drivers)))
+                for i, f in enumerate(feats(t)):
+                    lp += math.log((counts[d].get(f, 0) + 1.0) / (n_of[d] + len(vocab[i]) + 1))
+                score[d] = lp
+            top = max(score.values())
+            tot = sum(math.exp(x - top) for x in score.values())
+            best = max(drivers, key=lambda d: score[d])
+            pct = int(round(100.0 / tot))
+            if pct >= 75:
+                out[t["id"]] = (best, "habits", pct)
+                continue
+        out[t["id"]] = (drivers[0], "unsure", 0)
+    return out
 
 
 class Tracker(object):
@@ -690,6 +764,9 @@ class Tracker(object):
                     "top": 0, "temps": [], "points": [],
                     "start_regen": v.get("regen_kwh"), "brakes": 0, "brake_s": 0.0, "brake_on": None, "brake_seen": False,
                 }
+                both = dict(v)
+                both.update(upd)
+                tr["prof"] = {k: both[k] for k in PROFILE_KEYS if both.get(k) is not None}
                 if upd.get("brake", v.get("brake")) is True and "brake" in upd:
                     tr["brake_on"], tr["brakes"], tr["brake_seen"] = now, 1, True
                 if tr["start_loc"]:
@@ -718,6 +795,12 @@ class Tracker(object):
             if tr.get("brake_on"):   # parked with a foot on the brake: count the time up to parking
                 tr["brake_s"] = tr.get("brake_s", 0.0) + min(now - tr["brake_on"], 600)
                 tr["brake_on"] = None
+        if now - tr["start"] < 300:
+            # the driver's profile settings as the trip begins (a profile can still be loading as the car moves off)
+            prof = tr.setdefault("prof", {})
+            for k in PROFILE_KEYS:
+                if upd.get(k) is not None:
+                    prof[k] = upd[k]
         if upd.get("speed_kmh"):
             tr["top"] = max(tr["top"], upd["speed_kmh"])
         self._brake_update(now, tr, upd, v)
@@ -797,6 +880,8 @@ class Tracker(object):
             "end_loc": [round(x, 5) for x in end_loc] if end_loc else None,
             "start_place": None, "end_place": None, "points": len(pts),
         }
+        if tr.get("prof"):
+            rec["prof"] = tr["prof"]
         if tr.get("brake_seen"):
             rec["brakes"] = tr.get("brakes", 0)
             rec["brake_s"] = int(round(tr.get("brake_s", 0)))
@@ -1100,7 +1185,18 @@ class Tracker(object):
     def get_trips(self, days):
         cut = self.clock() - days * 86400 if days > 0 else 0
         with self.lock:
-            return [dict(t) for t in self.trips if t["start"] >= cut]
+            guesses = guess_drivers(self.trips, self.s.drivers)
+            out = []
+            for t in self.trips:
+                if t["start"] < cut:
+                    continue
+                t = dict(t)
+                t.pop("prof", None)
+                g = guesses.get(t["id"])
+                if g:
+                    t["driver_guess"], t["driver_how"], t["driver_pct"] = g
+                out.append(t)
+            return out
 
     def set_work(self, tid, work):
         """Mark a trip as a work trip (or not). Saved straight away, since it's something you entered."""
@@ -1170,6 +1266,9 @@ class Tracker(object):
         second = part(rec, 1 - f, go_t, rec["end"], b[0][:2], rec.get("end_loc") or b[-1][:2])
         second["id"] = go_t if go_t != rec["id"] else go_t + 1
         first["end_place"], second["start_place"] = None, None
+        # the second part had someone else at the wheel (that's why it's split), so its driver is worked out afresh
+        second.pop("prof", None)
+        second.pop("driver", None)
         if rec.get("soc_start") is not None and rec.get("soc_end") is not None:
             mid = int(round(rec["soc_start"] + (rec["soc_end"] - rec["soc_start"]) * f))
             first["soc_end"], second["soc_start"] = mid, mid
@@ -1196,6 +1295,7 @@ class Tracker(object):
             rec = next((dict(t) for t in self.trips if t["id"] == tid), None)
         if not rec:
             return None
+        rec.pop("prof", None)
         rec["route"] = self.store.load_route(tid) if self.store else []
         return rec
 
@@ -1437,6 +1537,12 @@ def simulate(tracker, clock):
                        "regen_kwh": round(kwh * random.uniform(0.1, 0.25), 2),
                        "start_place": "Home" if leg[0] == home else names[ri],
                        "end_place": "Home" if leg[-1] == home else names[ri], "points": len(pts)}
+                # each route has its own driver, with their own profile settings; the first two days are picked
+                # by hand, so the rest can be worked out from them
+                rec["prof"] = {"p_follow": 3 + ri * 2, "p_temp": 21.0 + ri * 2}
+                drv = tracker.s.drivers
+                if drv and day < 2:
+                    rec["driver"] = drv[ri % len(drv)]
                 tracker.trips.append(rec)
                 tracker._sim_routes[rec["id"]] = pts
                 start = tt + 2 * 3600
@@ -1447,7 +1553,8 @@ def simulate(tracker, clock):
         odo, soc, ac = 12480.0, 64.0, 0.0
         upd = {"version": "2026.38.6", "update_version": "2026.44.1", "locked": True, "doors_open": [],
                "win_fd": "Closed", "win_fp": "Closed", "win_rd": "Closed", "win_rp": "Closed", "sentry": "Off",
-               "limit": 90, "brick_max": 3.342, "brick_min": 3.326, "gear": "P", "_loc": home}
+               "limit": 90, "brick_max": 3.342, "brick_min": 3.326, "gear": "P", "_loc": home,
+               "p_follow": 3, "p_temp": 21.0}
         tracker.vehicle_update(upd)
         drive = routes[0] + list(reversed(routes[0]))
         while True:
